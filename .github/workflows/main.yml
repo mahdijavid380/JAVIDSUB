@@ -11,7 +11,7 @@ permissions:
 jobs:
   update-sub:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repo
@@ -25,10 +25,18 @@ jobs:
       - name: Install Dependencies
         run: pip install requests
 
+      - name: Download xray-core
+        run: |
+          wget -q https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -q Xray-linux-64.zip -d xray-bin
+          chmod +x xray-bin/xray
+          ./xray-bin/xray version | head -1
+
       - name: Run Merge Script
         env:
           MY_SUBS_LIST: ${{ secrets.MY_SUBS_LIST }}
           PYTHONUNBUFFERED: "1"
+          XRAY_BIN: ./xray-bin/xray
         run: python process.py
 
       - name: Upload Artifacts

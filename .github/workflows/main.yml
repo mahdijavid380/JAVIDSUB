@@ -40,9 +40,14 @@ jobs:
           retention-days: 7
 
       - name: Push Results
+        if: always()
         run: |
           git config --global user.name "JAVID-BOT"
           git config --global user.email "bot@javid.com"
-          git add JAVIDSUB.txt
-          git diff-index --quiet HEAD || git commit -m "Update: $(date -u)"
-          git push
+          if [ -f JAVIDSUB.txt ]; then
+            git add JAVIDSUB.txt
+            git diff-index --quiet HEAD || git commit -m "Update: $(date -u)"
+            git push
+          else
+            echo "JAVIDSUB.txt not found; skipping commit."
+          fi

@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import re
-from collections import OrderedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
@@ -258,8 +257,21 @@ def fingerprint(config: str) -> str:
 
 
 def get_subscription_urls():
-    raw = os.getenv("MY_SUBS_LIST", "")
-    # Support newline, comma, or semicolon separated secrets.
+    """
+    Priority:
+      1. MY_SUBS_LIST environment variable (set by GitHub Actions secret in CI)
+      2. Local file named 'MY_SUBS_LIST' or 'MY_SUBS_LIST.txt' (dev/testing)
+    """
+    raw = os.getenv("MY_SUBS_LIST", "").strip()
+
+    if not raw:
+        for filename in ("MY_SUBS_LIST", "MY_SUBS_LIST.txt"):
+            if os.path.exists(filename):
+                with open(filename, "r", encoding="utf-8") as f:
+                    raw = f.read()
+                print(f"INFO: خواندن لینک‌ها از فایل محلی '{filename}'")
+                break
+
     return [
         item.strip().strip('"').strip("'")
         for item in re.split(r"[\r\n,;]+", raw)
@@ -277,6 +289,30 @@ def fetch_subscription(session: requests.Session, url: str):
     return decode_subscription(response.text)
 
 
+def decode_line_to_configs(line: str) -> list:
+    """
+    Convert a single raw line into one or more plain config lines.
+    Handles:
+    - Already-plain configs (vless://, vmess://, trojan://, ss://, ...)
+    - Base64-encoded blobs mixed inside a plain-text subscription
+    """
+    line = line.strip()
+    if not line:
+        return []
+    if is_valid_config(line):
+        return [line]
+
+    decoded = decode_base64_text(line)
+    if decoded:
+        result = []
+        for sub_line in decoded.splitlines():
+            sub_line = sub_line.strip()
+            if is_valid_config(sub_line):
+                result.append(sub_line)
+        return result
+    return []
+
+
 def fetch_and_process_subs():
     urls = get_subscription_urls()
     if not urls:
@@ -285,9 +321,13 @@ def fetch_and_process_subs():
 
     print(f"تعداد منابع ورودی: {len(urls)}")
     session = requests.Session()
-    all_configs = []
+    seen_fingerprints = set()
+    final_configs = []
     totals = {
         "downloaded_lines": 0,
+        "valid_configs": 0,
+        "duplicates_removed": 0,
+        "invalid_lines": 0,
         "errors": 0,
     }
 
@@ -301,47 +341,60 @@ def fetch_and_process_subs():
         }
         try:
             content = fetch_subscription(session, url)
-            lines = [line.strip() for line in content.splitlines() if line.strip()]
-            stats["lines"] = len(lines)
+            raw_lines = [line.strip() for line in content.splitlines() if line.strip()]
+            stats["lines"] = len(raw_lines)
+            totals["downloaded_lines"] += stats["lines"]
 
-            for line in lines:
-                # Preserve every non-empty line without validating or deduplicating.
-                all_configs.append(line)
-                stats["added"] += 1
+            for raw_line in raw_lines:
+                configs_from_line = decode_line_to_configs(raw_line)
+                if not configs_from_line:
+                    stats["invalid"] += 1
+                    totals["invalid_lines"] += 1
+                    continue
+                for config in configs_from_line:
+                    stats["valid"] += 1
+                    totals["valid_configs"] += 1
+                    fp = fingerprint(config)
+                    if fp in seen_fingerprints:
+                        stats["duplicates"] += 1
+                        totals["duplicates_removed"] += 1
+                        continue
+                    seen_fingerprints.add(fp)
+                    final_configs.append(config)
+                    stats["added"] += 1
 
             print(
                 f"[{index}/{len(urls)}] OK | "
-                f"خطوط دریافت‌شده: {stats['lines']} | "
-                f"خطوط نگه‌داشته‌شده: {stats['added']} | منبع: {url[:75]}"
+                f"خطوط: {stats['lines']} | معتبر: {stats['valid']} | "
+                f"افزوده‌شده: {stats['added']} | تکراری: {stats['duplicates']} | "
+                f"نامعتبر: {stats['invalid']} | منبع: {url[:60]}"
             )
         except requests.RequestException as exc:
             totals["errors"] += 1
-            print(f"[{index}/{len(urls)}] ERROR | دریافت منبع ناموفق: {url[:75]} | {exc}")
+            print(f"[{index}/{len(urls)}] ERROR | دریافت ناموفق: {url[:60]} | {exc}")
         except Exception as exc:
             totals["errors"] += 1
-            print(f"[{index}/{len(urls)}] ERROR | پردازش منبع ناموفق: {url[:75]} | {exc}")
+            print(f"[{index}/{len(urls)}] ERROR | پردازش ناموفق: {url[:60]} | {exc}")
 
-        totals["downloaded_lines"] += stats["lines"]
-
-    final_configs = all_configs
     print("\n========== گزارش نهایی JAVIDSUB ==========")
     print(f"تعداد منابع: {len(urls)}")
-    print(f"مجموع خطوط غیرخالی دریافت‌شده: {totals['downloaded_lines']}")
-    print("اعتبارسنجی کانفیگ‌ها: غیرفعال")
-    print("حذف موارد تکراری: غیرفعال")
-    print(f"خطاهای دریافت/پردازش منبع: {totals['errors']}")
-    print(f"تعداد خطوط خروجی (با احتساب همه خطوط ورودی): {len(final_configs)}")
+    print(f"مجموع خطوط دریافت‌شده: {totals['downloaded_lines']}")
+    print(f"کانفیگ‌های معتبر: {totals['valid_configs']}")
+    print(f"تکراری‌های حذف‌شده: {totals['duplicates_removed']}")
+    print(f"خطوط نامعتبر: {totals['invalid_lines']}")
+    print(f"خطاهای منبع: {totals['errors']}")
+    print(f"تعداد نهایی کانفیگ‌های یکتا: {len(final_configs)}")
     print("===========================================\n")
 
     if not final_configs:
-        print("ERROR: هیچ خط غیرخالی‌ای دریافت نشد؛ خروجی قبلی حفظ می‌شود.")
+        print("ERROR: هیچ کانفیگ معتبری یافت نشد؛ خروجی قبلی حفظ می‌شود.")
         raise SystemExit(1)
 
     output_path = "JAVIDSUB.txt"
     with open(output_path, "w", encoding="utf-8", newline="\n") as output:
         output.write("\n".join(final_configs) + "\n")
 
-    print(f"فایل {output_path} با {len(final_configs)} خط ذخیره شد؛ اعتبارسنجی و حذف تکراری‌ها انجام نشد.")
+    print(f"فایل {output_path} با {len(final_configs)} کانفیگ یکتا ذخیره شد.")
 
 
 if __name__ == "__main__":
